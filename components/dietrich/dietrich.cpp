@@ -74,10 +74,19 @@ bool Dietrich::is_valid_crc_(const uint8_t *response, size_t n) {
 
 // mcr3 frames carry a CRC16; calenta_v1_p5 frames use an XOR checksum instead,
 // so for that variant we validate the response header (0x02 0x41 0x06)
-bool Dietrich::frame_valid_(const uint8_t *response, size_t n) const {
+//
+// A valid CRC alone is not enough for mcr3. When busy, the boiler answers with a
+// 10-byte NAK that carries no data but has a valid CRC and echoes the command,
+// e.g. 02 00 FE 15 08 10 1C A0 08 03 (byte 3 is 0x15 = NAK instead of 0x06 = ACK).
+// Decoded at fixed offsets, its CRC bytes and end marker were published as
+// counters. So also check ACK, the length byte, the markers, the echoed command
+// bytes and that the frame is long enough for every byte the caller reads.
+bool Dietrich::frame_valid_(const uint8_t *response, size_t n, const uint8_t *request, size_t min_len) const {
   if (this->variant_ == DIETRICH_VARIANT_CALENTA_V1_P5)
     return n >= 3 && response[0] == 2 && response[1] == 65 && response[2] == 6;
-  return is_valid_crc_(response, n);
+  return n >= min_len && n >= 10 && response[0] == 0x02 && response[3] == 0x06 && response[n - 1] == 0x03 &&
+         n == (size_t) response[4] + 2 && response[5] == request[5] && response[6] == request[6] &&
+         is_valid_crc_(response, n);
 }
 
 size_t Dietrich::read_response_(uint8_t *buffer, size_t len) {
@@ -104,7 +113,8 @@ void Dietrich::get_sample_() {
   // calenta_v1_p5 sample data (up to sub_state) is shifted one byte towards the frame start
   const int o = this->variant_ == DIETRICH_VARIANT_CALENTA_V1_P5 ? -1 : 0;
 
-  if (this->frame_valid_(readdata, n)) {
+  // request and minimum length (last byte read + CRC + 0x03) only matter for mcr3
+  if (this->frame_valid_(readdata, n, CMD_SAMPLE_MCR3, 65)) {
     uint8_t bits = 0;
 
     this->publish_(this->flow_temp_sensor_, temp_or_nan_((readdata[8 + o] * 256) + readdata[7 + o]));
@@ -179,7 +189,7 @@ void Dietrich::get_sample_() {
 
     this->read_all_ = !this->read_all_;
   } else {
-    ESP_LOGD(TAG, "crc error");
+    ESP_LOGW(TAG, "sample reply rejected (NAK, bad CRC, length or command echo)");
   }
 
   ESP_LOGD(TAG, "sample data: %s", hex_str_(readdata, sizeof(readdata)).c_str());
@@ -198,7 +208,7 @@ void Dietrich::get_counter_() {
 
   size_t n = this->read_response_(readdata, sizeof(readdata));
 
-  if (this->frame_valid_(readdata, n)) {
+  if (this->frame_valid_(readdata, n, CMD_COUNTER1_MCR3, 26)) {
     if (calenta) {
       this->publish_(this->hours_run_pump_sensor_, ((readdata[12] * 256) + readdata[13]) * 2);
       this->publish_(this->hours_run_3way_sensor_, ((readdata[14] * 256) + readdata[15]) * 2);
@@ -215,6 +225,8 @@ void Dietrich::get_counter_() {
       this->publish_(this->number_of_3way_valve_cycles_sensor_, ((readdata[19] * 256) + readdata[20]) * 8);
       this->publish_(this->burner_start_dhw_sensor_, ((readdata[21] * 256) + readdata[22]) * 8);
     }
+  } else {
+    ESP_LOGW(TAG, "counter1 reply rejected (NAK, bad CRC, length or command echo)");
   }
 
   ESP_LOGD(TAG, "counter1 data: %s", hex_str_(readdata, sizeof(readdata)).c_str());
@@ -228,7 +240,7 @@ void Dietrich::get_counter_() {
 
   n = this->read_response_(readdata, sizeof(readdata));
 
-  if (this->frame_valid_(readdata, n)) {
+  if (this->frame_valid_(readdata, n, CMD_COUNTER2_MCR3, 16)) {
     if (calenta) {
       this->publish_(this->pump_starts_sensor_, ((readdata[6] * 256) + readdata[7]) * 8);
       this->publish_(this->number_of_3way_valve_cycles_sensor_, ((readdata[8] * 256) + readdata[9]) * 8);
@@ -241,6 +253,8 @@ void Dietrich::get_counter_() {
       this->publish_(this->failed_burner_start_sensor_, (readdata[9] * 256) + readdata[10]);
       this->publish_(this->number_flame_loss_sensor_, (readdata[11] * 256) + readdata[12]);
     }
+  } else {
+    ESP_LOGW(TAG, "counter2 reply rejected (NAK, bad CRC, length or command echo)");
   }
 
   ESP_LOGD(TAG, "counter2 data: %s", hex_str_(readdata, sizeof(readdata)).c_str());

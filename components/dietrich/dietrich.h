@@ -105,7 +105,9 @@ class Dietrich : public PollingComponent, public uart::UARTDevice {
   // API/WiFi stack fed so Home Assistant does not disconnect
   void publish_(sensor::Sensor *s, float value, uint32_t wait = 100);
   size_t read_response_(uint8_t *buffer, size_t len);
-  bool frame_valid_(const uint8_t *response, size_t n) const;
+  // request: the command that was sent, mcr3 replies must echo its bytes 5-6;
+  // min_len: shortest mcr3 reply that holds every byte the caller reads
+  bool frame_valid_(const uint8_t *response, size_t n, const uint8_t *request, size_t min_len) const;
   static bool is_valid_crc_(const uint8_t *response, size_t n);
   static float signed_float_(float value);
   static float temp_or_nan_(uint16_t raw);
