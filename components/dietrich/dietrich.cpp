@@ -46,7 +46,7 @@ void Dietrich::publish_(sensor::Sensor *s, float value, uint32_t wait) {
   if (s == nullptr)
     return;
   s->publish_state(value);
-  delay(wait);  // delay for esphome to not disconnect api
+  delay(wait > 20 ? 20 : wait);  // short pause keeps WiFi/MQTT fed without blocking for seconds
 }
 
 // CRC16 (poly 0xA001, init 0xFFFF) over bytes 1..n-4; the frame ends with CRC (LSB, MSB) and 0x03
@@ -80,31 +80,63 @@ bool Dietrich::frame_valid_(const uint8_t *response, size_t n) const {
   return is_valid_crc_(response, n);
 }
 
-size_t Dietrich::read_response_(uint8_t *buffer, size_t len) {
+// Discard anything still in the RX buffer (e.g. a late answer to an earlier
+// request) so it can never be mistaken for the answer to the next request.
+void Dietrich::flush_rx_() {
+  uint8_t dummy;
+  while (this->available())
+    this->read_byte(&dummy);
+}
+
+// Read one complete frame: wait until the length given in the header
+// (byte 4, frame = len + 2 bytes for mcr3) has arrived, or until timeout.
+size_t Dietrich::read_response_(uint8_t *buffer, size_t len, uint32_t timeout_ms) {
   memset(buffer, 0, len);
   size_t n = 0;
-  while (this->available() && n < len) {
-    buffer[n] = this->read();
-    n++;
+  const uint32_t start = millis();
+  uint32_t last_byte = start;
+  while (millis() - start < timeout_ms && n < len) {
+    if (this->available()) {
+      this->read_byte(&buffer[n]);
+      n++;
+      last_byte = millis();
+      if (this->variant_ == DIETRICH_VARIANT_MCR3 && n >= 5 && n >= (size_t) buffer[4] + 2)
+        break;  // complete mcr3 frame
+    } else {
+      // calenta_v1_p5 has no length check here: stop after 30 ms of silence
+      if (n > 0 && millis() - last_byte > 30)
+        break;
+      delay(1);
+    }
   }
   return n;
+}
+
+// mcr3: the answer echoes the two command bytes of the request (bytes 5 and 6),
+// e.g. 02 01 for sample data, 10 1C for counter1, 10 1D for counter2.
+bool Dietrich::matches_request_(const uint8_t *response, size_t n, const uint8_t *request) const {
+  if (this->variant_ != DIETRICH_VARIANT_MCR3)
+    return true;
+  if (n < 7 || n != (size_t) response[4] + 2)
+    return false;
+  return response[5] == request[5] && response[6] == request[6];
 }
 
 void Dietrich::get_sample_() {
   uint8_t readdata[80];
 
+  this->flush_rx_();
   if (this->variant_ == DIETRICH_VARIANT_CALENTA_V1_P5) {
     this->write_array(CMD_SAMPLE_CALENTA, sizeof(CMD_SAMPLE_CALENTA));
   } else {
     this->write_array(CMD_SAMPLE_MCR3, sizeof(CMD_SAMPLE_MCR3));
   }
-  delay(250);
 
-  size_t n = this->read_response_(readdata, sizeof(readdata));
+  size_t n = this->read_response_(readdata, sizeof(readdata), 500);
   // calenta_v1_p5 sample data (up to sub_state) is shifted one byte towards the frame start
   const int o = this->variant_ == DIETRICH_VARIANT_CALENTA_V1_P5 ? -1 : 0;
 
-  if (this->frame_valid_(readdata, n)) {
+  if (this->frame_valid_(readdata, n) && this->matches_request_(readdata, n, CMD_SAMPLE_MCR3)) {
     uint8_t bits = 0;
 
     this->publish_(this->flow_temp_sensor_, temp_or_nan_((readdata[8 + o] * 256) + readdata[7 + o]));
@@ -179,26 +211,26 @@ void Dietrich::get_sample_() {
 
     this->read_all_ = !this->read_all_;
   } else {
-    ESP_LOGD(TAG, "crc error");
+    ESP_LOGW(TAG, "sample: invalid or foreign frame (%u bytes) ignored", (unsigned) n);
   }
 
   ESP_LOGD(TAG, "sample data: %s", hex_str_(readdata, sizeof(readdata)).c_str());
 }
 
 void Dietrich::get_counter_() {
-  uint8_t readdata[28];
+  uint8_t readdata[80];  // was 28: too small to be sure a whole counter frame fits
   const bool calenta = this->variant_ == DIETRICH_VARIANT_CALENTA_V1_P5;
 
+  this->flush_rx_();
   if (calenta) {
     this->write_array(CMD_COUNTER1_CALENTA, sizeof(CMD_COUNTER1_CALENTA));
   } else {
     this->write_array(CMD_COUNTER1_MCR3, sizeof(CMD_COUNTER1_MCR3));
   }
-  delay(150);
 
-  size_t n = this->read_response_(readdata, sizeof(readdata));
+  size_t n = this->read_response_(readdata, sizeof(readdata), 500);
 
-  if (this->frame_valid_(readdata, n)) {
+  if (this->frame_valid_(readdata, n) && this->matches_request_(readdata, n, CMD_COUNTER1_MCR3)) {
     if (calenta) {
       this->publish_(this->hours_run_pump_sensor_, ((readdata[12] * 256) + readdata[13]) * 2);
       this->publish_(this->hours_run_3way_sensor_, ((readdata[14] * 256) + readdata[15]) * 2);
@@ -215,20 +247,21 @@ void Dietrich::get_counter_() {
       this->publish_(this->number_of_3way_valve_cycles_sensor_, ((readdata[19] * 256) + readdata[20]) * 8);
       this->publish_(this->burner_start_dhw_sensor_, ((readdata[21] * 256) + readdata[22]) * 8);
     }
+  } else {
+    ESP_LOGW(TAG, "counter1: invalid or foreign frame (%u bytes) ignored", (unsigned) n);
   }
-
   ESP_LOGD(TAG, "counter1 data: %s", hex_str_(readdata, sizeof(readdata)).c_str());
 
+  this->flush_rx_();
   if (calenta) {
     this->write_array(CMD_COUNTER2_CALENTA, sizeof(CMD_COUNTER2_CALENTA));
   } else {
     this->write_array(CMD_COUNTER2_MCR3, sizeof(CMD_COUNTER2_MCR3));
   }
-  delay(150);
 
-  n = this->read_response_(readdata, sizeof(readdata));
+  n = this->read_response_(readdata, sizeof(readdata), 500);
 
-  if (this->frame_valid_(readdata, n)) {
+  if (this->frame_valid_(readdata, n) && this->matches_request_(readdata, n, CMD_COUNTER2_MCR3)) {
     if (calenta) {
       this->publish_(this->pump_starts_sensor_, ((readdata[6] * 256) + readdata[7]) * 8);
       this->publish_(this->number_of_3way_valve_cycles_sensor_, ((readdata[8] * 256) + readdata[9]) * 8);
@@ -241,8 +274,9 @@ void Dietrich::get_counter_() {
       this->publish_(this->failed_burner_start_sensor_, (readdata[9] * 256) + readdata[10]);
       this->publish_(this->number_flame_loss_sensor_, (readdata[11] * 256) + readdata[12]);
     }
+  } else {
+    ESP_LOGW(TAG, "counter2: invalid or foreign frame (%u bytes) ignored", (unsigned) n);
   }
-
   ESP_LOGD(TAG, "counter2 data: %s", hex_str_(readdata, sizeof(readdata)).c_str());
 }
 
